@@ -4,6 +4,7 @@ import chromadb
 from chromadb.utils import embedding_functions
 from typing import List, Dict, Any
 from dotenv import load_dotenv
+from utils.common import should_ignore
 
 load_dotenv()
 
@@ -83,33 +84,6 @@ def chunk_file_content(content: str, chunk_size: int = 50, overlap: int = 10) ->
             break
 
     return chunks
-
-def should_ignore(file_path: str, ignore_patterns: List[str] = None) -> bool:
-    """
-    Check if a file should be ignored.
-    """
-    if ignore_patterns is None:
-        ignore_patterns = [
-            '.git', '__pycache__', 'node_modules', 'venv',
-            '.env', '.DS_Store', 'chroma_db', 'dist', 'build',
-            '.png', '.jpg', '.jpeg', '.gif', '.ico', '.svg',
-            '.pyc', '.zip', '.tar', '.gz'
-        ]
-
-    # Check if any part of the path is in ignore list
-    parts = file_path.split(os.sep)
-    for part in parts:
-        if part.startswith('.'): # Ignore hidden files/dirs by default
-            return True
-        if part in ignore_patterns:
-            return True
-
-    # Check extensions
-    _, ext = os.path.splitext(file_path)
-    if ext in ignore_patterns:
-        return True
-
-    return False
 
 def ingest_codebase(root_dir: str, force_reindex: bool = False) -> int:
     """

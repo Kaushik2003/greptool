@@ -11,7 +11,7 @@ from utils.read_file import read_file
 from utils.delete_file import delete_file
 from utils.replace_file import replace_file
 from utils.search_ops import grep_search
-from utils.dir_ops import list_dir
+from utils.dir_ops import list_dir, list_all_files
 from utils.rag_ops import retrieve
 
 # Set up logging
@@ -108,6 +108,144 @@ def format_history_summary(history: List[Dict[str, Any]]) -> str:
         history_str += "\n" if i < len(history) - 1 else ""
     
     return history_str
+
+#############################################
+# Planner Agent Node
+#############################################
+class PlannerAgent(Node):
+    def prep(self, shared: Dict[str, Any]) -> Tuple[str, List[str]]:
+        user_query = shared.get("user_query", "")
+        working_dir = shared.get("working_dir", ".")
+        all_files = list_all_files(working_dir)
+        return user_query, all_files
+
+    def exec(self, inputs: Tuple[str, List[str]]) -> List[str]:
+        user_query, all_files = inputs
+        logger.info("PlannerAgent: Analyzing query and file structure...")
+
+        if not all_files:
+            return []
+
+        file_list_str = "\n".join(all_files)
+
+        prompt = f"""
+You are the Planner Agent for an intelligent coding assistant.
+Your goal is to identify which files are likely relevant to the user's request so they can be loaded into the context immediately.
+
+User Request: {user_query}
+
+Available Files:
+{file_list_str}
+
+Analyze the request and the file list. Return a YAML object with a list of file paths that should be read.
+Be selective! Only choose files that are clearly relevant. If no files are relevant, return an empty list.
+Limit your selection to the top 3-5 most relevant files to avoid context bloat.
+
+Response Format:
+```yaml
+reason: "Explanation of why these files are relevant"
+files:
+  - "path/to/file1.py"
+  - "path/to/file2.py"
+```
+"""
+        response = call_llm(prompt)
+
+        files_to_read = []
+        yaml_content = ""
+        if "```yaml" in response:
+            yaml_blocks = response.split("```yaml")
+            if len(yaml_blocks) > 1:
+                yaml_content = yaml_blocks[1].split("```")[0].strip()
+        elif "```yml" in response:
+            yaml_blocks = response.split("```yml")
+            if len(yaml_blocks) > 1:
+                yaml_content = yaml_blocks[1].split("```")[0].strip()
+        elif "```" in response:
+            yaml_blocks = response.split("```")
+            if len(yaml_blocks) > 1:
+                yaml_content = yaml_blocks[1].strip()
+        else:
+            yaml_content = response.strip()
+
+        if yaml_content:
+            try:
+                plan = yaml.safe_load(yaml_content)
+                if isinstance(plan, dict) and "files" in plan and isinstance(plan["files"], list):
+                    files_to_read = plan["files"]
+                    logger.info(f"Planner identified files: {files_to_read}")
+            except Exception as e:
+                logger.error(f"Failed to parse Planner response: {e}")
+
+        return files_to_read
+
+    def post(self, shared: Dict[str, Any], prep_res: Tuple[str, List[str]], exec_res: List[str]) -> str:
+        # Store files to load in shared
+        shared["files_to_load"] = exec_res
+        return "done"
+
+#############################################
+# Context Bootstrapper Node
+#############################################
+class ContextBootstrapperNode(Node):
+    def prep(self, shared: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "working_dir": shared.get("working_dir", "."),
+            "files_to_load": shared.get("files_to_load", [])
+        }
+
+    def exec(self, params: Dict[str, Any]) -> List[Dict[str, Any]]:
+        working_dir = params["working_dir"]
+        files = params["files_to_load"]
+        results = []
+
+        for file_path in files:
+            full_path = os.path.join(working_dir, file_path)
+            content, success = read_file(full_path)
+            if success:
+                results.append({
+                    "path": file_path,
+                    "content": content,
+                    "success": True
+                })
+            else:
+                results.append({
+                    "path": file_path,
+                    "error": content,
+                    "success": False
+                })
+        return results
+
+    def post(self, shared: Dict[str, Any], prep_res: Dict[str, Any], exec_res: List[Dict[str, Any]]) -> str:
+        if "active_file_context" not in shared:
+            shared["active_file_context"] = {}
+
+        loaded_count = 0
+        for res in exec_res:
+            if res["success"]:
+                shared["active_file_context"][res["path"]] = res["content"]
+                loaded_count += 1
+
+                # Log to history
+                if "history" not in shared:
+                    shared["history"] = []
+                shared["history"].append({
+                    "tool": "add_to_context",
+                    "reason": "Auto-loaded by Planner Agent",
+                    "params": {"target_file": res["path"]},
+                    "result": {
+                        "success": True,
+                        "content": "<File added to Active Context. Content hidden to save space.>"
+                    },
+                    "timestamp": datetime.now().isoformat()
+                })
+
+        if loaded_count > 0:
+            logger.info(f"ContextBootstrapper: Loaded {loaded_count} files into active context.")
+
+        # Clean up temporary shared state
+        shared.pop("files_to_load", None)
+        return "done"
 
 #############################################
 # Main Decision Agent Node
@@ -902,6 +1040,9 @@ def create_edit_agent() -> Flow:
 #############################################
 def create_main_flow() -> Flow:
     # Create nodes
+    planner_agent = PlannerAgent()
+    context_bootstrapper = ContextBootstrapperNode()
+
     main_agent = MainDecisionAgent()
     add_context_action = AddToContextAction()
     drop_context_action = DropContextAction()
@@ -912,6 +1053,10 @@ def create_main_flow() -> Flow:
     edit_agent = create_edit_agent()
     format_response = FormatResponseNode()
     
+    # New sequence: Planner -> Bootstrapper -> Main Agent
+    planner_agent >> context_bootstrapper
+    context_bootstrapper >> main_agent
+
     # Connect main agent to action nodes
     main_agent - "add_to_context" >> add_context_action
     main_agent - "drop_context" >> drop_context_action
@@ -932,7 +1077,7 @@ def create_main_flow() -> Flow:
     edit_agent >> main_agent
     
     # Create flow
-    return Flow(start=main_agent)
+    return Flow(start=planner_agent)
 
 # Create the main flow
 coding_agent_flow = create_main_flow()
