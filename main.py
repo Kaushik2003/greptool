@@ -2,6 +2,7 @@ import os
 import argparse
 import logging
 from flow import coding_agent_flow
+from utils.rag_ops import ingest_codebase
 
 # Set up logging
 logging.basicConfig(
@@ -24,18 +25,36 @@ def main():
     parser.add_argument('--query', '-q', type=str, help='User query to process', required=False)
     parser.add_argument('--working-dir', '-d', type=str, default=os.path.join(os.getcwd(), "project"), 
                         help='Working directory for file operations (default: current directory)')
+    parser.add_argument('--reindex', action='store_true', help='Force re-indexing of the codebase')
     args = parser.parse_args()
     
     # If no query provided via command line, ask for it
     user_query = args.query
     if not user_query:
-        user_query = input("What would you like me to help you with? ")
+        try:
+            user_query = input("What would you like me to help you with? ")
+        except EOFError:
+            # Handle non-interactive environments
+            logger.error("No query provided and stdin is closed.")
+            return
+
+    if not user_query:
+         logger.info("No query provided. Exiting.")
+         return
+
+    # Initialize RAG
+    logger.info("Initializing knowledge base...")
+    try:
+        ingest_codebase(args.working_dir, force_reindex=args.reindex)
+    except Exception as e:
+        logger.warning(f"Failed to initialize knowledge base: {e}")
     
     # Initialize shared memory
     shared = {
         "user_query": user_query,
         "working_dir": args.working_dir,
         "history": [],
+        "active_file_context": {},  # Initialize active context
         "response": None
     }
     

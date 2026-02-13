@@ -12,6 +12,7 @@ from utils.delete_file import delete_file
 from utils.replace_file import replace_file
 from utils.search_ops import grep_search
 from utils.dir_ops import list_dir
+from utils.rag_ops import retrieve
 
 # Set up logging
 logging.basicConfig(
@@ -52,10 +53,19 @@ def format_history_summary(history: List[Dict[str, Any]]) -> str:
                 history_str += f"- Result: {'Success' if success else 'Failed'}\n"
                 
                 # Add tool-specific details
-                if action['tool'] == 'read_file' and success:
-                    content = result.get("content", "")
-                    # Show full content without truncating
-                    history_str += f"- Content: {content}\n"
+                if action['tool'] == 'add_to_context' and success:
+                    # Content is hidden to save space as it's in active context
+                    history_str += "- Content: <File added to Active Context. Content hidden to save space.>\n"
+                elif action['tool'] == 'read_file' and success:
+                    # Legacy support or if used elsewhere
+                    history_str += "- Content: <File content read.>\n"
+                elif action['tool'] == 'drop_context' and success:
+                    history_str += f"- Message: {result.get('message')}\n"
+                elif action['tool'] == 'semantic_search' and success:
+                    results = result.get("results", [])
+                    history_str += f"- Results: {len(results)} chunks found\n"
+                    for j, res in enumerate(results):
+                        history_str += f"  {j+1}. {res['metadata']['file_path']} (Lines {res['metadata']['start_line']}-{res['metadata']['end_line']})\n"
                 elif action['tool'] == 'grep_search' and success:
                     matches = result.get("matches", [])
                     history_str += f"- Matches: {len(matches)}\n"
@@ -103,39 +113,72 @@ def format_history_summary(history: List[Dict[str, Any]]) -> str:
 # Main Decision Agent Node
 #############################################
 class MainDecisionAgent(Node):
-    def prep(self, shared: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]]]:
+    def prep(self, shared: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]], str]:
         # Get user query and history
         user_query = shared.get("user_query", "")
         history = shared.get("history", [])
         
-        return user_query, history
+        # Prepare Active Context Summary
+        active_context = shared.get("active_file_context", {})
+        active_files_summary = ""
+        if not active_context:
+            active_files_summary = "No files currently in active context."
+        else:
+            for file_path, content in active_context.items():
+                active_files_summary += f"File: {file_path}\nContent:\n{content}\n---\n"
+
+        return user_query, history, active_files_summary
     
-    def exec(self, inputs: Tuple[str, List[Dict[str, Any]]]) -> Dict[str, Any]:
-        user_query, history = inputs
+    def exec(self, inputs: Tuple[str, List[Dict[str, Any]], str]) -> Dict[str, Any]:
+        user_query, history, active_files_summary = inputs
         logger.info(f"MainDecisionAgent: Analyzing user query: {user_query}")
 
         # Format history using the utility function with 'basic' detail level
         history_str = format_history_summary(history)
         
         # Create prompt for the LLM using YAML instead of JSON
-        prompt = f"""You are a coding assistant that helps modify and navigate code. Given the following request, 
-decide which tool to use from the available options.
+        prompt = f"""You are CodeMind, an intelligent coding agent that helps modify and navigate code.
+Given the following request, decide which tool to use from the available options.
 
-User request: {user_query}
+[ACTIVE CONTEXT]
+The following files are currently loaded in your memory. You can see their full content here:
+{active_files_summary}
+(If the file you need is not here, use 'add_to_context' to read it. If you are done with a file, use 'drop_context' to save tokens.)
 
+[HISTORY]
 Here are the actions you performed:
 {history_str}
+(Note: Past file contents are hidden in history to save space. Rely on Active Context.)
+
+[GOAL]
+User request: {user_query}
 
 Available tools:
-1. read_file: Read content from a file
+1. add_to_context: Read content from a file and add it to Active Context
    - Parameters: target_file (path)
    - Example:
-     tool: read_file
+     tool: add_to_context
      reason: I need to read the main.py file to understand its structure
      params:
        target_file: main.py
 
-2. edit_file: Make changes to a file
+2. drop_context: Remove a file from Active Context
+   - Parameters: target_file (path)
+   - Example:
+     tool: drop_context
+     reason: I am done with temp.txt and want to save tokens
+     params:
+       target_file: temp.txt
+
+3. semantic_search: Search the codebase for relevant code chunks using natural language
+   - Parameters: query (string)
+   - Example:
+     tool: semantic_search
+     reason: I need to find where authentication is handled
+     params:
+       query: authentication logic
+
+4. edit_file: Make changes to a file
    - Parameters: target_file (path), instructions, code_edit
    - Code_edit_instructions:
        - The code changes with context, following these rules:
@@ -157,7 +200,7 @@ Available tools:
             }}
             // ... existing file reading code ...
 
-3. delete_file: Remove a file
+5. delete_file: Remove a file
    - Parameters: target_file (path)
    - Example:
      tool: delete_file
@@ -165,7 +208,7 @@ Available tools:
      params:
        target_file: temp.txt
 
-4. grep_search: Search for patterns in files
+6. grep_search: Search for patterns in files (exact match/regex)
    - Parameters: query, case_sensitive (optional), include_pattern (optional), exclude_pattern (optional)
    - Example:
      tool: grep_search
@@ -175,7 +218,7 @@ Available tools:
        include_pattern: "*.py"
        case_sensitive: false
 
-5. list_dir: List contents of a directory
+7. list_dir: List contents of a directory
    - Parameters: relative_workspace_path
    - Example:
      tool: list_dir
@@ -184,16 +227,16 @@ Available tools:
        relative_workspace_path: utils
    - Result: Returns a tree visualization of the directory structure
 
-6. finish: End the process and provide final response
+8. finish: End the process and provide final response
    - No parameters required
    - Example:
      tool: finish
-     reason: I have completed the requested task of finding all logger instances
+     reason: I have completed the requested task
      params: {{}}
 
 Respond with a YAML object containing:
 ```yaml
-tool: one of: read_file, edit_file, delete_file, grep_search, list_dir, finish
+tool: one of: add_to_context, drop_context, semantic_search, edit_file, delete_file, grep_search, list_dir, finish
 reason: |
   detailed explanation of why you chose this tool and what you intend to do
   if you chose finish, explain why no more actions are needed
@@ -278,9 +321,9 @@ If you believe no more actions are needed, use "finish" as the tool and explain 
         return exec_res["tool"]
 
 #############################################
-# Read File Action Node
+# Add To Context Action Node
 #############################################
-class ReadFileAction(Node):
+class AddToContextAction(Node):
     def prep(self, shared: Dict[str, Any]) -> str:
         # Get parameters from the last history entry
         history = shared.get("history", [])
@@ -299,7 +342,7 @@ class ReadFileAction(Node):
         
         # Use the reason for logging instead of explanation
         reason = last_action.get("reason", "No reason provided")
-        logger.info(f"ReadFileAction: {reason}")
+        logger.info(f"AddToContextAction: {reason}")
         
         return full_path
     
@@ -311,12 +354,92 @@ class ReadFileAction(Node):
         # Unpack the tuple returned by read_file()
         content, success = exec_res
         
+        if success:
+            # Add to active context
+            if "active_file_context" not in shared:
+                shared["active_file_context"] = {}
+            shared["active_file_context"][prep_res] = content
+            logger.info(f"File added to active context: {prep_res}")
+
         # Update the result in the last history entry
         history = shared.get("history", [])
         if history:
             history[-1]["result"] = {
                 "success": success,
-                "content": content
+                "content": content if not success else "<Content hidden, added to context>"
+            }
+
+#############################################
+# Drop Context Action Node
+#############################################
+class DropContextAction(Node):
+    def prep(self, shared: Dict[str, Any]) -> str:
+        history = shared.get("history", [])
+        last_action = history[-1]
+        file_path = last_action["params"].get("target_file")
+
+        if not file_path:
+            raise ValueError("Missing target_file parameter")
+
+        working_dir = shared.get("working_dir", "")
+        full_path = os.path.join(working_dir, file_path) if working_dir else file_path
+
+        return full_path
+
+    def exec(self, file_path: str) -> str:
+        # This execution just passes the file path to post, logic is in post as it modifies shared
+        return file_path
+
+    def post(self, shared: Dict[str, Any], prep_res: str, exec_res: str) -> str:
+        file_path = exec_res
+        success = False
+        message = "File not found in active context."
+
+        if "active_file_context" in shared and file_path in shared["active_file_context"]:
+            del shared["active_file_context"][file_path]
+            success = True
+            message = "File removed from active context."
+            logger.info(f"File dropped from active context: {file_path}")
+
+        history = shared.get("history", [])
+        if history:
+            history[-1]["result"] = {
+                "success": success,
+                "message": message
+            }
+
+#############################################
+# Semantic Search Action Node
+#############################################
+class SemanticSearchAction(Node):
+    def prep(self, shared: Dict[str, Any]) -> str:
+        history = shared.get("history", [])
+        last_action = history[-1]
+        query = last_action["params"].get("query")
+
+        if not query:
+            raise ValueError("Missing query parameter")
+
+        logger.info(f"SemanticSearchAction: {query}")
+        return query
+
+    def exec(self, query: str) -> List[Dict[str, Any]]:
+        # Call RAG retrieve
+        try:
+            results = retrieve(query)
+            return results
+        except Exception as e:
+            logger.error(f"Semantic search failed: {e}")
+            return []
+
+    def post(self, shared: Dict[str, Any], prep_res: str, exec_res: List[Dict[str, Any]]) -> str:
+        success = True if exec_res else False
+
+        history = shared.get("history", [])
+        if history:
+            history[-1]["result"] = {
+                "success": success,
+                "results": exec_res
             }
 
 #############################################
@@ -780,7 +903,9 @@ def create_edit_agent() -> Flow:
 def create_main_flow() -> Flow:
     # Create nodes
     main_agent = MainDecisionAgent()
-    read_action = ReadFileAction()
+    add_context_action = AddToContextAction()
+    drop_context_action = DropContextAction()
+    semantic_search_action = SemanticSearchAction()
     grep_action = GrepSearchAction()
     list_dir_action = ListDirAction()
     delete_action = DeleteFileAction()
@@ -788,7 +913,9 @@ def create_main_flow() -> Flow:
     format_response = FormatResponseNode()
     
     # Connect main agent to action nodes
-    main_agent - "read_file" >> read_action
+    main_agent - "add_to_context" >> add_context_action
+    main_agent - "drop_context" >> drop_context_action
+    main_agent - "semantic_search" >> semantic_search_action
     main_agent - "grep_search" >> grep_action
     main_agent - "list_dir" >> list_dir_action
     main_agent - "delete_file" >> delete_action
@@ -796,7 +923,9 @@ def create_main_flow() -> Flow:
     main_agent - "finish" >> format_response
     
     # Connect action nodes back to main agent using default action
-    read_action >> main_agent
+    add_context_action >> main_agent
+    drop_context_action >> main_agent
+    semantic_search_action >> main_agent
     grep_action >> main_agent
     list_dir_action >> main_agent
     delete_action >> main_agent
