@@ -1,5 +1,6 @@
 import os
 from typing import List, Dict, Any, Tuple
+from utils.common import should_ignore
 
 def _build_tree_str(items: List[Dict[str, Any]], prefix: str = "", is_last: bool = True, show_all: bool = True) -> str:
     """
@@ -13,7 +14,7 @@ def _build_tree_str(items: List[Dict[str, Any]], prefix: str = "", is_last: bool
     
     # Process directories first
     for i, item in enumerate(dirs):
-        is_last_item = i == len(dirs) == 0 and len(files) == 0
+        is_last_item = i == len(dirs) - 1 and len(files) == 0
         connector = "└──" if is_last_item else "├──"
         tree_str += f"{prefix}{connector} {item['name']}/\n"
         
@@ -59,6 +60,11 @@ def list_dir(relative_workspace_path: str) -> Tuple[bool, str]:
         try:
             for item in os.listdir(path):
                 item_path = os.path.join(path, item)
+
+                # Check ignore
+                if should_ignore(item_path):
+                    continue
+
                 is_dir = os.path.isdir(item_path)
                 
                 item_info = {
@@ -102,11 +108,40 @@ def list_dir(relative_workspace_path: str) -> Tuple[bool, str]:
     except Exception as e:
         return False, ""
 
+def list_all_files(root_dir: str) -> List[str]:
+    """
+    Return a flat list of all files in the directory tree (ignoring common patterns).
+    """
+    file_list = []
+    try:
+        for root, dirs, files in os.walk(root_dir):
+            # Remove ignored directories from traversal
+            dirs[:] = [d for d in dirs if not should_ignore(os.path.join(root, d))]
+
+            for file in files:
+                file_path = os.path.join(root, file)
+                if should_ignore(file_path):
+                    continue
+
+                rel_path = os.path.relpath(file_path, root_dir)
+                file_list.append(rel_path)
+    except Exception as e:
+        pass
+
+    return sorted(file_list)
+
 if __name__ == "__main__":
     # Test the list_dir function
-    success, tree_str = list_dir("..")
+    success, tree_str = list_dir(".")
     print(f"Directory listing success: {success}")
     
     # Print tree visualization
     print("\nDirectory Tree:")
-    print(tree_str) 
+    print(tree_str)
+
+    print("\nAll Files:")
+    all_files = list_all_files(".")
+    for f in all_files[:10]:
+        print(f)
+    if len(all_files) > 10:
+        print("...")
